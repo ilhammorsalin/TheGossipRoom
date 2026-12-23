@@ -1,27 +1,61 @@
+import json
+
+import httpx
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 app = FastAPI()
 
 
 rooms = {}
+histories = {}
 
 
-async def echo_text(ws: WebSocket, room: str, name: str):
+async def broadcast(room: str, name: str, text: str):
+    for caller in rooms[room]:
+        await caller.send_text(name + ": " + text)
+
+
+async def listen(ws: WebSocket, room: str, name: str):
     while True:
         text = await ws.receive_text()
-        for caller in rooms[room]:
-            await caller.send_text(name + " : " + text)
+        histories.setdefault(room, []).append(
+            {"role": "user", "content": name + ": " + text}
+        )
+        await broadcast(room, name, text)
+        answer = await ask_max(room)
+        histories[room].append({"role": "assistant", "content": answer})
+        print(json.dumps(histories[room], indent=2, ensure_ascii=False))
+        await broadcast(room, "max", answer)
 
 
 @app.websocket("/ws/{room}/{name}")
-async def echo(ws: WebSocket, room: str, name: str):
+async def join_room(ws: WebSocket, room: str, name: str):
     await ws.accept()
     rooms.setdefault(room, []).append(ws)
     try:
-        await echo_text(ws, room, name)
+        await listen(ws, room, name)
     except WebSocketDisconnect:
         rooms[room].remove(ws)
         print("Client disconnected")
+
+
+async def ask_max(room: str):
+    async with httpx.AsyncClient(timeout=120) as client:
+        reply = await client.post(
+            "http://localhost:11434/api/chat",
+            json={
+                "model": "lfm3:latest",
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "You are Max, a non chalant, chill, friendly dude who loves to make sarcastic, laconic replies to questions. You are not sycophantic, you dont have to be agreeable all the time.",
+                    },
+                    *histories[room],
+                ],
+                "stream": False,
+            },
+        )
+    return reply.json()["message"]["content"]
 
 
 # task
@@ -42,3 +76,7 @@ async def echo(ws: WebSocket, room: str, name: str):
 # ------
 # () => ws.send("hello ")
 # echo: hello
+#
+# commands
+# ---------
+# uvicorn main:app --reload
